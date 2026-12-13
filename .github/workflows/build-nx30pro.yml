@@ -1,0 +1,159 @@
+# Build the ImmortalWrt firmware and U-Boot images for the H3C Magic NX30 Pro.
+# Runs on every push to the "nx30pro-25.12.2" branch, or manually from the Actions tab.
+name: build-nx30pro
+
+on:
+  push:
+    branches:
+      - nx30pro-25.12.2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-nx30pro-${{ github.ref }}
+  cancel-in-progress: true
+
+# "bash" turns on pipefail, so "make ... | tee build.log" fails the step when make fails
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /opt/hostedtoolcache/CodeQL /usr/lib/jvm /opt/az \
+              /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools python3-dev \
+            rsync swig unzip zlib1g-dev file wget
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_h3c_magic-nx30-pro=y
+          # BTF type information in the kernel, which honk and dae need to load their eBPF programs.
+          # The build system only switches this on by default for the official buildbots.
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          # Everything honk depends on goes into the image: a self-built kernel has its own module
+          # fingerprint, so kernel modules from the official feeds cannot be installed afterwards.
+          CONFIG_PACKAGE_kmod-nfnetlink-queue=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_libstdcpp6=y
+          CONFIG_PACKAGE_v2ray-geoip=y
+          CONFIG_PACKAGE_v2ray-geosite=y
+          CONFIG_PACKAGE_coreutils-timeout=y
+          CONFIG_PACKAGE_flock=y
+          EOF
+          make defconfig
+          # Simplified Chinese for every LuCI app that ended up in the config
+          {
+            echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
+            sed -n 's/^CONFIG_PACKAGE_luci-\(app\|mod\|proto\|theme\)-\(.*\)=y$/CONFIG_PACKAGE_luci-i18n-\2-zh-cn=y/p' .config
+          } >> .config
+          make defconfig
+          # symbols without a matching translation are dropped by "make defconfig"
+          echo "Chinese packs: $(grep -c '^CONFIG_PACKAGE_luci-i18n-.*-zh-cn=y' .config)"
+          grep '^CONFIG_PACKAGE_luci-i18n-.*-zh-cn=y' .config
+
+      - name: Check that the options asked for survived "make defconfig"
+        run: |
+          # A misspelt or unavailable symbol is dropped silently, and the build would then run
+          # for an hour before the image turns out not to be the one that was wanted.
+          missing=0
+          for symbol in \
+            CONFIG_KERNEL_DEBUG_INFO_BTF \
+            CONFIG_PACKAGE_kmod-nfnetlink-queue \
+            CONFIG_PACKAGE_kmod-nft-queue \
+            CONFIG_PACKAGE_kmod-sched-core \
+            CONFIG_PACKAGE_kmod-sched-bpf \
+            CONFIG_PACKAGE_kmod-veth \
+            CONFIG_PACKAGE_libstdcpp6 \
+            CONFIG_PACKAGE_v2ray-geoip \
+            CONFIG_PACKAGE_v2ray-geosite \
+            CONFIG_PACKAGE_coreutils-timeout \
+            CONFIG_PACKAGE_flock
+          do
+            if grep -q "^${symbol}=y$" .config; then
+              echo "ok: ${symbol}"
+            else
+              echo "MISSING: ${symbol}"
+              missing=1
+            fi
+          done
+          exit ${missing}
+
+      - name: Download sources
+        run: make -j"$(nproc)" download
+
+      - name: Build
+        run: make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Show end of build log
+        if: always()
+        run: tail -n 80 build.log || true
+
+      - name: List built images
+        run: |
+          cd bin/targets/mediatek/filogic
+          ls -l
+          for f in *-h3c_magic-nx30-pro-squashfs-sysupgrade.itb *-h3c_magic-nx30-pro-bl31-uboot.fip; do
+            [ -e "$f" ] || { echo "missing: $f"; exit 1; }
+          done
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-nx30pro-images
+          path: |
+            bin/targets/mediatek/filogic/*h3c_magic-nx30-pro-*
+            bin/targets/mediatek/filogic/sha256sums
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check the partition table in the built files
+        run: |
+          # Reads the device tree out of the finished files: U-Boot and the kernel
+          # keep a partition table each, and both must carry the enlarged ubi.
+          python3 .github/scripts/fdt_ubi.py --expect 0x7280000 \
+            bin/targets/mediatek/filogic/*-h3c_magic-nx30-pro-bl31-uboot.fip \
+            bin/targets/mediatek/filogic/*-h3c_magic-nx30-pro-squashfs-sysupgrade.itb
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-nx30pro-build-log
+          path: |
+            build.log
+            .config
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
