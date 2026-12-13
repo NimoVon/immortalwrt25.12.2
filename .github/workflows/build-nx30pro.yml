@@ -57,7 +57,10 @@ jobs:
           CONFIG_TARGET_mediatek_filogic=y
           CONFIG_TARGET_mediatek_filogic_DEVICE_h3c_magic-nx30-pro=y
           # BTF type information in the kernel, which honk and dae need to load their eBPF programs.
-          # The build system only switches this on by default for the official buildbots.
+          # The build system only switches this on by default for the official buildbots, and it stays
+          # unavailable while "Reduce debugging information" is on, which it is by default off the buildbots.
+          CONFIG_KERNEL_DEBUG_INFO=y
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
           CONFIG_KERNEL_DEBUG_INFO_BTF=y
           # Everything honk depends on goes into the image: a self-built kernel has its own module
           # fingerprint, so kernel modules from the official feeds cannot be installed afterwards.
@@ -66,7 +69,9 @@ jobs:
           CONFIG_PACKAGE_kmod-sched-core=y
           CONFIG_PACKAGE_kmod-sched-bpf=y
           CONFIG_PACKAGE_kmod-veth=y
-          CONFIG_PACKAGE_libstdcpp6=y
+          # libstdcpp is the name of the build option; the package it builds is called libstdcpp6
+          # (its ABI version is appended), and that is the name honk depends on.
+          CONFIG_PACKAGE_libstdcpp=y
           CONFIG_PACKAGE_v2ray-geoip=y
           CONFIG_PACKAGE_v2ray-geosite=y
           CONFIG_PACKAGE_coreutils-timeout=y
@@ -88,6 +93,13 @@ jobs:
           # A misspelt or unavailable symbol is dropped silently, and the build would then run
           # for an hour before the image turns out not to be the one that was wanted.
           missing=0
+          # BTF is unavailable while "Reduce debugging information" is on, so that one has to stay off.
+          if grep -q '^# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set$' .config; then
+            echo "ok: CONFIG_KERNEL_DEBUG_INFO_REDUCED is off"
+          else
+            echo "MISSING: CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set"
+            missing=1
+          fi
           for symbol in \
             CONFIG_KERNEL_DEBUG_INFO_BTF \
             CONFIG_PACKAGE_kmod-nfnetlink-queue \
@@ -95,7 +107,7 @@ jobs:
             CONFIG_PACKAGE_kmod-sched-core \
             CONFIG_PACKAGE_kmod-sched-bpf \
             CONFIG_PACKAGE_kmod-veth \
-            CONFIG_PACKAGE_libstdcpp6 \
+            CONFIG_PACKAGE_libstdcpp \
             CONFIG_PACKAGE_v2ray-geoip \
             CONFIG_PACKAGE_v2ray-geosite \
             CONFIG_PACKAGE_coreutils-timeout \
